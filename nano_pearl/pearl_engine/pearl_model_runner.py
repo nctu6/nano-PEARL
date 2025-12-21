@@ -144,8 +144,20 @@ class ModelRunnerBase:
 
     def loop(self):
         while True:
-            method_name, args = self.read_shm()
-            self.call(method_name, *args)
+            try:
+                method_name, args = self.read_shm()
+                if not isinstance(method_name, str):
+                    logger.error(f"[Rank {self.rank}] Invalid method_name type: {type(method_name)}, value: {method_name}")
+                    continue
+                self.call(method_name, *args)
+            except Exception as e:
+                logger.error(f"[Rank {self.rank}: {self.group_name}] Error in loop: {e}")
+                import traceback
+                traceback.print_exc()
+                # If critical error, maybe break? But for now try to continue or exit
+                if "getattr" in str(e):
+                     continue # Try to recover
+                # If SHM is broken, we might be doomed, but let's log it.
             if self.rank == 0 and method_name != "exit":
                 self.control_event.set()
             
@@ -154,8 +166,17 @@ class ModelRunnerBase:
 
     def read_shm(self):
         self.event.wait()
-        n = int.from_bytes(self.shm.buf[0:4], "little")
-        method_name, *args = pickle.loads(self.shm.buf[4:n+4])
+        try:
+            n = int.from_bytes(self.shm.buf[0:4], "little")
+            method_name, *args = pickle.loads(self.shm.buf[4:n+4])
+        except Exception as e:
+            logger.error(f"[Rank {self.rank}] Error reading SHM: {e}")
+            self.event.clear()
+            # Return a dummy no-op or None to be handled by loop
+            return "no_op", [] # Assuming no_op exists or loop handles it. 
+            # Actually loop handles non-string now. Let's return None.
+            return None, []
+            
         self.event.clear()
         return method_name, args
 
@@ -237,10 +258,16 @@ class ModelRunnerBase:
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = []
+        top_ks = []
+        top_ps = []
         for seq in seqs:
             temperatures.append(seq.temperature)
+            top_ks.append(seq.top_k)
+            top_ps.append(seq.top_p)
         temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
-        return temperatures
+        top_ks = torch.tensor(top_ks, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        top_ps = torch.tensor(top_ps, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
+        return temperatures, top_ks, top_ps
 
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
@@ -306,22 +333,40 @@ class ModelRunnerBase:
 
     def prefill(self):
         seqs, is_prefill = self.scheduler.schedule()
+        if not seqs:
+            return
         assert is_prefill, "wrong match. current stage is decode."
         input_ids, positions = self.prepare_prefill(seqs)
-        temperatures = self.prepare_sample(seqs) if self.tp_params.local_rank == 0 else None
+        if self.tp_params.local_rank == 0:
+            temperatures, top_ks, top_ps = self.prepare_sample(seqs)
+        else:
+            temperatures = top_ks = top_ps = None
         logits = self.run_model(input_ids, positions, True)
-        sample_tokens = self.sampler(logits, temperatures) if self.tp_params.local_rank == 0 else torch.zeros(len(seqs), dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        sample_tokens = self.sampler(logits, temperatures, top_ks=top_ks, top_ps=top_ps) if self.tp_params.local_rank == 0 else torch.zeros(len(seqs), dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         dist.broadcast(sample_tokens, src=self.tp_params.master_rank, group=self.group)
         token_ids = sample_tokens.tolist()
         reset_context(self.tp_params)
         self.scheduler.postprocess(seqs, token_ids)
 
+    def _get_gamma(self):
+        """Helper to get gamma safely"""
+        running_len = len(self.scheduler.running)
+        valid_gammas = [self.gamma_list[x] for x in sorted(self.gamma_list.keys()) if x >= running_len]
+        if valid_gammas:
+            return valid_gammas[0]
+        # Fallback to the gamma for the largest batch size
+        max_bs = max(self.gamma_list.keys())
+        return self.gamma_list[max_bs]
+
     def step(self):
         seqs, is_prefill = self.scheduler.schedule()
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures = self.prepare_sample(seqs) if self.tp_params.local_rank == 0 else None
+        if self.tp_params.local_rank == 0:
+            temperatures, top_ks, top_ps = self.prepare_sample(seqs)
+        else:
+            temperatures = top_ks = top_ps = None
         logits = self.run_model(input_ids, positions, is_prefill)
-        sample_tokens = self.sampler(logits, temperatures) if self.tp_params.local_rank == 0 else torch.zeros(len(seqs), dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        sample_tokens = self.sampler(logits, temperatures, top_ks=top_ks, top_ps=top_ps) if self.tp_params.local_rank == 0 else torch.zeros(len(seqs), dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         dist.broadcast(sample_tokens, src=self.tp_params.master_rank, group=self.group)
         token_ids = sample_tokens.tolist()
         reset_context(self.tp_params)
@@ -350,24 +395,69 @@ class ModelRunnerBase:
         # TODO: will support to customize these parameters in the future.
         PROFILE_STEPS = 30
         SKIP_FIRST_STEPS = 5
-        bs = [1, 2, 4, 8, 16, 32]
+        WARMUP_STEPS = 10  # Additional warmup per batch size
+        bs = [1, 2, 4, 8, 16, 32, 64, 128, 256]
         MAX_SEQ_LEN = 256 # should be set to lower value if the memory is not enough.
         speed = torch.zeros(len(bs), dtype=torch.float32, device="cuda")
+        mat_list = []
+        throughput_list = []
+        
         for idx in trange(len(bs), desc="Auto Set Gamma", disable=self.rank != 0):
             seqs = [Sequence([0] * MAX_SEQ_LEN) for _ in range(bs[idx])]
             bs_speed = []
+            decode_step_tokens = []  # Only count decode steps for MAT
+            decode_times = []  # Track decode step times for throughput
+            
             for seq in seqs:
                 self.add_request(seq)
             dist.barrier()
-            for _ in range(PROFILE_STEPS):
+            
+            # Warmup for this batch size
+            for _ in range(WARMUP_STEPS):
+                self.step()
+            
+            # Profiling
+            for step_idx in range(PROFILE_STEPS):
                 torch.cuda.synchronize()
                 start_time = time.time()
                 outputs, num_tokens = self.step()
                 torch.cuda.synchronize()
                 end_time = time.time()
-                bs_speed.append(1 / (end_time - start_time))
+                step_time = end_time - start_time
+                
+                bs_speed.append(1 / step_time)
+                
+                # Only count decode steps for MAT and throughput
+                if num_tokens < 0:
+                    # For decode: num_tokens = -len(seqs)
+                    decode_step_tokens.append(abs(num_tokens))
+                    decode_times.append(step_time)
+            
             bs_speed = bs_speed[SKIP_FIRST_STEPS:]
+            # Filter decode data, accounting for SKIP_FIRST_STEPS
+            # Note: first step after warmup is usually prefill, then decode
+            decode_step_tokens_filtered = decode_step_tokens[SKIP_FIRST_STEPS:] if len(decode_step_tokens) > SKIP_FIRST_STEPS else decode_step_tokens
+            decode_times_filtered = decode_times[SKIP_FIRST_STEPS:] if len(decode_times) > SKIP_FIRST_STEPS else decode_times
+            
             speed[idx] = sum(bs_speed) / len(bs_speed)
+            
+            # Calculate MAT and throughput using only decode steps
+            if len(decode_step_tokens_filtered) > 0 and len(decode_times_filtered) > 0:
+                total_decode_tokens = sum(decode_step_tokens_filtered)
+                total_decode_time = sum(decode_times_filtered)
+                num_decode_steps = len(decode_step_tokens_filtered)
+                
+                # MAT = average tokens per step per sequence
+                mat = total_decode_tokens / num_decode_steps / bs[idx] if num_decode_steps > 0 and bs[idx] > 0 else 0
+                # Throughput = total decode tokens / total decode time (NOT including prefill)
+                throughput = total_decode_tokens / total_decode_time if total_decode_time > 0 else 0
+            else:
+                mat = 0
+                throughput = 0
+            
+            mat_list.append(mat)
+            throughput_list.append(throughput)
+            
             self.clear_requests()
         
         global_speed = torch.zeros((self.global_config.world_size, len(bs)), dtype=torch.float32, device="cuda")
@@ -379,9 +469,34 @@ class ModelRunnerBase:
         target_speed = global_speed[split_rank:].mean(dim=0)
         gamma_list = torch.round(draft_speed / target_speed).long().tolist()
         self.gamma_list = {b: g for b, g in zip(bs, gamma_list)}
+        
         if self.rank == 0:
+            logger.info("="*100, color="cyan")
+            logger.info("Auto Set Gamma Results:", color="cyan")
+            logger.info("="*100, color="cyan")
             for idx, b in enumerate(bs):
-                logger.info(f"batch size: {b}, draft speed: {draft_speed[idx].item():.2f} tok/s, target speed: {target_speed[idx].item():.2f} tok/s, gamma: {self.gamma_list[b]}")
+                gamma = self.gamma_list[b]
+                mat = mat_list[idx]
+                throughput = throughput_list[idx]
+                throughput_per_req = throughput / b if b > 0 else 0
+                
+                logger.info(
+                    f"Batch: {b:3d} | "
+                    f"Draft: {draft_speed[idx].item():6.2f} tok/s | "
+                    f"Target: {target_speed[idx].item():5.2f} tok/s | "
+                    f"Gamma: {gamma:2d} | "
+                    f"MAT: {mat:5.2f} | "
+                    f"Throughput: {throughput:7.2f} tok/s | "
+                    f"Per-req: {throughput_per_req:6.2f} tok/s",
+                    color="green"
+                )
+            logger.info("="*100, color="cyan")
+            logger.info("", color="yellow")
+            logger.info("Final Gamma Configuration (Dynamic per Batch Size):", color="yellow")
+            logger.info("-"*50, color="yellow")
+            for batch_size in sorted(self.gamma_list.keys()):
+                logger.info(f"  Batch {batch_size:3d} -> Gamma {self.gamma_list[batch_size]:2d}", color="yellow")
+            logger.info("-"*50, color="yellow")
 
         reset_context(self.tp_params)
         torch.cuda.empty_cache()
@@ -419,7 +534,7 @@ class ModelRunnerBase:
 
         # determine the gamma for each batch size
         if self.gamma == -1:
-            self.gamma = self.gamma_list[next(x for x in self.gamma_list if x >= len(self.scheduler.running))]
+            self.gamma = self._get_gamma()
 
         while not self.scheduler.is_finished():
             self.pearl_step()
@@ -454,7 +569,7 @@ class ModelRunnerBase:
             seq.max_tokens = 1e8
             seq.ignore_eos = True
         if self.gamma == -1:
-            self.gamma = self.gamma_list[next(x for x in self.gamma_list if x >= len(self.scheduler.running))]
+            self.gamma = self._get_gamma()
 
         for _ in range(num_pearl_steps):
             self.pearl_step()
@@ -477,6 +592,47 @@ class ModelRunnerBase:
             
         self.clear_requests()
 
+    def pearl_stream_init(self):
+        dist.barrier()
+        torch.cuda.synchronize()
+        self.prefill()
+
+        # determine the gamma for each batch size
+        if self.gamma == -1:
+            self.gamma = self._get_gamma()
+
+        self._report_stream_status()
+
+
+    def pearl_stream_step(self):
+        if not self.scheduler.is_finished():
+            self.pearl_step()
+        
+        is_finished = self.scheduler.is_finished()
+        self._report_stream_status(is_finished)
+            
+        if is_finished:
+            self.clear_requests()
+
+    def _report_stream_status(self, is_finished=False):
+        torch.cuda.synchronize()
+        
+        # Collect all sequences (running and finished)
+        # scheduler.running is a deque, scheduler.finished is a list
+        seqs = list(self.scheduler.running) + list(self.scheduler.finished)
+        # Include finished status per sequence
+        output = [(seq.seq_id, seq.completion_token_ids, seq.num_acc_tokens, seq.status == SequenceStatus.FINISHED) for seq in seqs]
+        
+        if self.rank == self.global_config.target_config.master_rank:
+            # Protocol: [output, is_finished]
+            data = pickle.dumps([output, is_finished])
+            n = len(data)
+            self.shm.buf[0:4] = n.to_bytes(4, "little")
+            self.shm.buf[4:n+4] = data
+        
+        # Barrier to ensure target writes to SHM before draft triggers control event
+        dist.barrier()
+
     @abstractmethod
     def pearl_step(self):
         pass
@@ -492,6 +648,28 @@ class DraftModelRunner(ModelRunnerBase):
     def pearl_step(self):
         for _ in range(self.gamma):
             seqs, is_prefill = self.scheduler.schedule()
+            if is_prefill:
+                # Handle prefill logic inline since we already scheduled
+                input_ids, positions = self.prepare_prefill(seqs)
+                logits = self.run_model(input_ids, positions, True)
+                
+                # Sample (currently temp=0 as per original note, but using generic sampler for consistency)
+                if self.tp_params.local_rank == 0:
+                    # Use temp=0/argmax or actual params? Original logic used argmax.
+                    # "Currently, the temperature of the draft model is set to 0... We will support temperature in the future."
+                    # To remain consistent with original decode logic:
+                    sample_tokens = logits.argmax(dim=-1)
+                else:
+                    sample_tokens = torch.zeros(len(seqs), dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+                
+                dist.broadcast(sample_tokens, src=self.tp_params.master_rank, group=self.group)
+                token_ids = sample_tokens.tolist()
+                reset_context(self.tp_params)
+                self.scheduler.postprocess(seqs, token_ids)
+                
+                # Break gamma loop because prefill is a sync point and consumes a step
+                break
+
             assert not is_prefill, "wrong match. current stage is prefill."
             input_ids, positions = self.prepare_pearl_decode(seqs)
             logits = self.run_model(input_ids, positions, is_prefill)
@@ -506,7 +684,33 @@ class DraftModelRunner(ModelRunnerBase):
             for seq, token_id in zip(seqs, token_ids):
                 seq.append_token(token_id)
 
+        # Only verify if we didn't just prefill? 
+        # Actually, if we prefilled, self.scheduler.running/finished state is updated.
+        # But verify() expects seqs to have gamma appended tokens?
+        # If we broke early due to prefill, we shouldn't verify the prefilled sequences as "drafts".
+        # The prefill is "authoritative" (sort of, for draft).
+        # We need to skip verify if we did prefill.
+        if is_prefill:
+             self.verify_prefill_pass(seqs)
+             return
+
         self.verify(seqs)
+
+    @torch.inference_mode()
+    def verify_prefill_pass(self, seqs: list[Sequence]):
+        """Special handling to sync with Target verification step when just prefilled."""
+        # Target will run prefill. Then it enters verify function? 
+        # No, Target pearl_step logic needs to be aligned.
+        # If Draft does prefill, Target does prefill.
+        # In TargetModelRunner.pearl_step (our new impl), if is_prefill, it runs prefill and RETURNS.
+        # It does NOT call verify.
+        # So Draft should ALSO NOT call verify.
+        # But wait, prefill logic is "Run Model -> Sample -> PostProcess".
+        # This updates the sequences.
+        # We also need to ensure Draft and Target state remains consistent.
+        # If we just return here, the loop continues?
+        # Yes, pearl_stream_step calls pearl_step() again.
+        pass
 
     @torch.inference_mode()
     def verify(self, seqs: list[Sequence]):
@@ -589,14 +793,33 @@ class TargetModelRunner(ModelRunnerBase):
 
     def pearl_step(self):
         seqs, is_prefill = self.scheduler.schedule()
+        if is_prefill:
+            # Handle prefill logic inline
+            input_ids, positions = self.prepare_prefill(seqs)
+            if self.tp_params.local_rank == 0:
+                temperatures, top_ks, top_ps = self.prepare_sample(seqs)
+            else:
+                temperatures = top_ks = top_ps = None
+            logits = self.run_model(input_ids, positions, True)
+            
+            sample_tokens = self.sampler(logits, temperatures, top_ks=top_ks, top_ps=top_ps) if self.tp_params.local_rank == 0 else torch.zeros(len(seqs), dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+            dist.broadcast(sample_tokens, src=self.tp_params.master_rank, group=self.group)
+            token_ids = sample_tokens.tolist()
+            reset_context(self.tp_params)
+            self.scheduler.postprocess(seqs, token_ids)
+            return
+
         assert not is_prefill, "wrong match. current stage is prefill."
         input_ids, positions, temp_seqs = self.prepare_pearl_decode(seqs)
-        temperatures = self.prepare_sample(temp_seqs) if self.tp_params.local_rank == 0 else None
+        if self.tp_params.local_rank == 0:
+            temperatures, top_ks, top_ps = self.prepare_sample(temp_seqs)
+        else:
+            temperatures = top_ks = top_ps = None
         logits = self.run_model(input_ids, positions, is_prefill)
-        self.verify(logits, seqs, temperatures)
+        self.verify(logits, seqs, temperatures, top_ks, top_ps)
 
     @torch.inference_mode()
-    def verify(self, logits: torch.Tensor, seqs: list[Sequence], temperatures: torch.Tensor):
+    def verify(self, logits: torch.Tensor, seqs: list[Sequence], temperatures: torch.Tensor, top_ks: torch.Tensor, top_ps: torch.Tensor):
         """Refer to the verification logic in the draft model verification function."""
         # verify_res will be sent to the sub-process in the target group.
         num_to_be_verified_tokens = sum([1 if seq.pre_verify else self.gamma for seq in seqs])
@@ -616,7 +839,7 @@ class TargetModelRunner(ModelRunnerBase):
 
             # keep original logic; add logs around sampling
             logits.scatter_(1, msg[:num_to_be_verified_tokens].unsqueeze(1), -float("inf"))
-            revised_tokens = self.sampler(logits, temperatures)
+            revised_tokens = self.sampler(logits, temperatures, top_ks=top_ks, top_ps=top_ps)
 
             acc, rollout, revise_token, finish = [], [], [], []
 

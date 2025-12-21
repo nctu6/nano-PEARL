@@ -27,6 +27,10 @@ class Sequence:
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
+        self.top_k = sampling_params.top_k
+        self.top_p = sampling_params.top_p
+        self.frequency_penalty = sampling_params.frequency_penalty
+        self.presence_penalty = sampling_params.presence_penalty
         self.pre_verify = True
         self.num_acc_tokens = []
         self.cur_acc_tokens = 0
@@ -90,11 +94,12 @@ class Sequence:
     def __getstate__(self):
         return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table,
                 self.temperature, self.ignore_eos, self.max_tokens, self.seq_id, self.pre_verify, 
-                self.num_acc_tokens, self.cur_acc_tokens,
+                self.num_acc_tokens, self.cur_acc_tokens, self.top_k, self.top_p, 
+                self.frequency_penalty, self.presence_penalty,
                 self.token_ids if self.num_completion_tokens == 0 else self.last_token)
 
     def __setstate__(self, state):
-        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table, self.temperature, self.ignore_eos, self.max_tokens, self.seq_id, self.pre_verify, self.num_acc_tokens, self.cur_acc_tokens = state[:-1]
+        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table, self.temperature, self.ignore_eos, self.max_tokens, self.seq_id, self.pre_verify, self.num_acc_tokens, self.cur_acc_tokens, self.top_k, self.top_p, self.frequency_penalty, self.presence_penalty = state[:-1]
         if self.num_completion_tokens == 0:
             self.token_ids = state[-1]
         else:

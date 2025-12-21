@@ -106,7 +106,7 @@ class PEARLEngine:
         self.controller.target_shm.unlink()
         
 
-    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
+    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams, request_id: str | int = None):
         if isinstance(prompt, str):
             prompt = self.tokenizer.apply_chat_template(
                 [{"role": "user", "content": prompt}],
@@ -115,6 +115,8 @@ class PEARLEngine:
             )
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
+        if request_id is not None:
+            seq.seq_id = request_id
         self.controller.write_draft_shm("add_request", seq)
         self.controller.write_target_shm("add_request", seq)
         self.control_event.wait()
@@ -162,3 +164,31 @@ class PEARLEngine:
         num_tokens = [len(t) for t in token_ids]
 
         return output_text, num_tokens, num_acc_tokens, time
+    def stream_generate(self):
+        # 1. Init
+        self.controller.write_draft_shm("pearl_stream_init")
+        self.controller.write_target_shm("pearl_stream_init")
+        self.control_event.wait()
+        self.control_event.clear()
+        
+        output, is_finished = self.controller.read_output()
+        yield self._process_stream_output(output), is_finished
+
+        # 2. Loop
+        while not is_finished:
+             self.controller.write_draft_shm("pearl_stream_step")
+             self.controller.write_target_shm("pearl_stream_step")
+             self.control_event.wait()
+             self.control_event.clear()
+             
+             output, is_finished = self.controller.read_output()
+             yield self._process_stream_output(output), is_finished
+
+    def _process_stream_output(self, output):
+        if not output:
+            return [], [], [], [], []
+        output = sorted(output, key=lambda x: x[0])
+        seq_id, token_ids, num_acc_tokens, finished = zip(*output)
+        output_text = [self.tokenizer.decode(t_ids, skip_special_tokens=False) for t_ids in token_ids]
+        num_tokens = [len(t) for t in token_ids]
+        return seq_id, output_text, num_tokens, num_acc_tokens, finished
