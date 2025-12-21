@@ -106,7 +106,11 @@ class BlockManager:
         seq.block_table = seq.block_table[:after_num_blocks]
 
     def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+        required_blocks = seq.num_blocks
+        current_blocks = len(seq.block_table)
+        if required_blocks > current_blocks:
+            return len(self.free_block_ids) >= (required_blocks - current_blocks)
+        return True
 
     def may_append(self, seq: Sequence):
         """
