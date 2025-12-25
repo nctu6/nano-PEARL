@@ -54,7 +54,7 @@ class ModelRunnerBase:
         Create 3 sub-groups for the draft and target group and verify group.
         """
         dist.init_process_group("nccl", 
-                                f"tcp://localhost:2333", 
+                                f"tcp://localhost:2334", 
                                 world_size=self.global_config.world_size,
                                 rank=self.rank)
         draft_group = dist.new_group(self.global_config.draft_config.devices)
@@ -130,6 +130,12 @@ class ModelRunnerBase:
         )
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.torch_dtype.itemsize
         self.global_config.num_kvcache_blocks = int(total * self.global_config.gpu_memory_utilization - used - peak + current) // block_bytes
+        
+        # Synchronize num_kvcache_blocks across all processes to ensure strict scheduler consistency
+        num_blocks = torch.tensor([self.global_config.num_kvcache_blocks], dtype=torch.int64, device="cuda")
+        dist.all_reduce(num_blocks, op=dist.ReduceOp.MIN)
+        self.global_config.num_kvcache_blocks = num_blocks.item()
+
         assert self.global_config.num_kvcache_blocks > 0
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, self.global_config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
         layer_id = 0
@@ -750,9 +756,10 @@ class DraftModelRunner(ModelRunnerBase):
                 if acc[idx]:
                     seq.pre_verify = False
                 else:
+                    was_pre_verify = seq.pre_verify
                     seq.pre_verify = True
                     self.scheduler.rollback(seq, self.gamma)
-                    if rollout[idx] > 1:
+                    if not was_pre_verify and rollout[idx] > 1:
                         self.scheduler.rollback(seq, rollout[idx] - 1)
                     seq.append_token(revise_token[idx])
 
@@ -903,10 +910,11 @@ class TargetModelRunner(ModelRunnerBase):
                     for token in next_round_input[self.gamma * idx:self.gamma * (idx + 1)]:
                         seq.append_token(token)
                 else:
+                    was_pre_verify = seq.pre_verify
                     seq.pre_verify = True
-                    if rollout[idx] > 1:
+                    if not was_pre_verify and rollout[idx] > 1:
                         self.scheduler.rollback(seq, rollout[idx] - 1)
-                    seq.append_token(revise_token[idx])        
+                    seq.append_token(revise_token[idx])
         
             if finish[idx]:
                 seq.status = SequenceStatus.FINISHED
@@ -915,3 +923,25 @@ class TargetModelRunner(ModelRunnerBase):
                 self.scheduler.running.remove(seq)
                 self.scheduler.finished.append(seq)
                 continue
+
+            # Check if the revised token is EOS
+            # Correct logic: n (accepted tokens) + 1 (revised).
+            # If rejected, n is valid. revise_token is the (n+1)-th.
+            # If n < gamma, we truncated. Is revise_token EOS?
+            n = 0
+            if seq.pre_verify: # Just switched to True
+                 # If we were pre_verify: n=0 (rejection).
+                 # If we were normal: n = gamma - rollout.
+                 pass
+            
+            # Simplified EOS check:
+            # We just appended revise_token[idx]. Check if it is EOS.
+            if not seq.ignore_eos and is_eos(revise_token[idx], self.scheduler.eos):
+                # But wait, original finish logic handled 'finish_flag' from judge.
+                # finish_flag covers accepted tokens.
+                # We need to cover the revise_token.
+                seq.status = SequenceStatus.FINISHED
+                seq.num_acc_tokens.append(seq.cur_acc_tokens)
+                self.scheduler.block_manager.deallocate(seq)
+                self.scheduler.running.remove(seq)
+                self.scheduler.finished.append(seq)

@@ -49,8 +49,24 @@ class Controller:
     def read_output(self):
         n = int.from_bytes(self.target_shm.buf[0:4], "little")
         data = self.target_shm.buf[4:n+4]
-        output, elapsed_time = pickle.loads(data)
-        return output, elapsed_time
+        try:
+            payload = pickle.loads(data)
+        except Exception as e:
+            logger.error(f"[Main Process] Failed to unpickle target output: {e}")
+            return None, None
+
+        # Expected payloads:
+        # - [output, elapsed_time] for generate/bench
+        # - [output, is_finished] for stream
+        if isinstance(payload, (list, tuple)):
+            if len(payload) == 2:
+                return payload[0], payload[1]
+            logger.error(f"[Main Process] Unexpected target payload length={len(payload)} type={type(payload)}; payload={payload}")
+            # Fallback: treat as output with unknown meta
+            return payload, None
+
+        logger.error(f"[Main Process] Unexpected target payload type: {type(payload)}; payload={payload}")
+        return payload, None
 
 
 class PEARLEngine:    
@@ -63,6 +79,11 @@ class PEARLEngine:
         self.control_event = ctx.Event()
         self.controller = Controller(config, self.control_event)
         self.tokenizer = AutoTokenizer.from_pretrained(self.config.draft_config.model, use_fast=True)
+        
+        # Add a lock to protect tokenizer access in concurrent scenarios
+        import threading
+        self.tokenizer_lock = threading.Lock()
+        
         config.eos = self.config.draft_config.eos
         logger.info(f"[Main Process] EOS token id: {config.eos}, EOS tokens: {self.tokenizer.decode(config.eos)}")   
 
@@ -131,7 +152,10 @@ class PEARLEngine:
         output, time = self.controller.read_output()
         output = sorted(output, key=lambda x: x[0])
         seq_id, token_ids, num_acc_tokens = zip(*output)
-        output_text = [self.tokenizer.decode(token_ids, skip_special_tokens=False) for token_ids in token_ids]
+        
+        with self.tokenizer_lock:
+            output_text = [self.tokenizer.decode(token_ids, skip_special_tokens=False) for token_ids in token_ids]
+        
         num_tokens = [len(t) for t in token_ids]
         
         return output_text, num_tokens, num_acc_tokens, time
@@ -146,7 +170,10 @@ class PEARLEngine:
         output, time = self.controller.read_output()
         output = sorted(output, key=lambda x: x[0])
         seq_id, token_ids, _ = zip(*output)
-        output_text = [self.tokenizer.decode(token_ids, skip_special_tokens=False) for token_ids in token_ids]
+        
+        with self.tokenizer_lock:
+            output_text = [self.tokenizer.decode(token_ids, skip_special_tokens=False) for token_ids in token_ids]
+        
         num_tokens = [len(t) for t in token_ids]
 
         return output_text, num_tokens, None, time
@@ -160,7 +187,10 @@ class PEARLEngine:
         output, time = self.controller.read_output()
         output = sorted(output, key=lambda x: x[0])
         seq_id, token_ids, num_acc_tokens = zip(*output)
-        output_text = [self.tokenizer.decode(token_ids, skip_special_tokens=False) for token_ids in token_ids]
+        
+        with self.tokenizer_lock:
+            output_text = [self.tokenizer.decode(token_ids, skip_special_tokens=False) for token_ids in token_ids]
+        
         num_tokens = [len(t) for t in token_ids]
 
         return output_text, num_tokens, num_acc_tokens, time
@@ -189,6 +219,18 @@ class PEARLEngine:
             return [], [], [], [], []
         output = sorted(output, key=lambda x: x[0])
         seq_id, token_ids, num_acc_tokens, finished = zip(*output)
-        output_text = [self.tokenizer.decode(t_ids, skip_special_tokens=False) for t_ids in token_ids]
+        
+        # DEBUG: Log token_ids before decoding
+        # for i, (sid, tids) in enumerate(zip(seq_id, token_ids)):
+        #     logger.info(f"[DEBUG] Seq {sid}: token_ids length = {len(tids)}, last 10 tokens = {tids[-10:]}")
+        
+        # Protect tokenizer.decode() with lock to prevent concurrent access corruption
+        with self.tokenizer_lock:
+            output_text = [self.tokenizer.decode(t_ids, skip_special_tokens=False) for t_ids in token_ids]
+        
+        # DEBUG: Log decoded text
+        # for i, (sid, text) in enumerate(zip(seq_id, output_text)):
+        #     logger.info(f"[DEBUG] Seq {sid}: decoded text length = {len(text)}, last 50 chars = {repr(text[-50:])}")
+        
         num_tokens = [len(t) for t in token_ids]
         return seq_id, output_text, num_tokens, num_acc_tokens, finished
